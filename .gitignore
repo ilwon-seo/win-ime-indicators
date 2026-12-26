@@ -1,7 +1,7 @@
-# Build outputs
-build/
-bin/
-obj/
+# Build outputs (C# / .NET / AutoHotkey compiled binaries)
+**/build/
+**/bin/
+**/obj/
 *.exe
 *.dll
 *.pdb
@@ -21,4 +21,4 @@ desktop.ini
 .DS_Store
 
 # Generated Stream Deck plugin executable (keep manifest.json & icons)
-com.local.currentchar.sdPlugin/CurrentCharPlugin.exe
+taskbar-char-badge/com.local.currentchar.sdPlugin/CurrentCharPlugin.exe
