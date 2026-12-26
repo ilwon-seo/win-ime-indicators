@@ -1,0 +1,39 @@
+{
+  "Actions": [
+    {
+      "Icon": "images/action",
+      "Name": "Current Char",
+      "States": [
+        {
+          "Image": "images/key",
+          "TitleAlignment": "middle",
+          "ShowTitle": false
+        }
+      ],
+      "SupportedInMultiActions": false,
+      "Tooltip": "Shows the character currently being typed in the focused Windows input.",
+      "UUID": "com.local.currentchar.display",
+      "Controllers": [
+        "Keypad"
+      ]
+    }
+  ],
+  "SDKVersion": 2,
+  "Author": "Local",
+  "CodePath": "CurrentCharPlugin.exe",
+  "Description": "Displays the current typing character (UIA primary with 2-beolsik Hangul hook fallback) on a Stream Deck button.",
+  "Name": "Current Typing Char",
+  "Icon": "images/plugin",
+  "Category": "Input",
+  "CategoryIcon": "images/category",
+  "Version": "1.0.0",
+  "OS": [
+    {
+      "Platform": "windows",
+      "MinimumVersion": "10"
+    }
+  ],
+  "Software": {
+    "MinimumVersion": "6.0"
+  }
+}

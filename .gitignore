@@ -1,0 +1,24 @@
+# Build outputs
+build/
+bin/
+obj/
+*.exe
+*.dll
+*.pdb
+*.log
+
+# Visual Studio / VS Code / Rider
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.sln.docstates
+
+# OS files
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# Generated Stream Deck plugin executable (keep manifest.json & icons)
+com.local.currentchar.sdPlugin/CurrentCharPlugin.exe
