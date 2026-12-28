@@ -17,8 +17,15 @@ namespace StreamDeckCurrentChar
 
         private bool _uiaSupported;
         private bool _uiaIsPassword;
+        private bool _uiaForcedFallbackForFocus;
         private string _lastFocusKey = string.Empty;
+        private string _lastRawUiaText = string.Empty;
+        private string _uiaTextAtLastKey = string.Empty;
+        private int _staleKeystrokeCount;
         private bool _hangulModeHint;
+        private bool? _lastTaskbarHangulMode;
+        private bool _suppressInitialFocusText;
+        private string _initialFocusText = string.Empty;
         private CharDisplayState _lastEmitted;
 
         public HybridCharTracker(Action<CharDisplayState> onStateChanged)
@@ -75,10 +82,17 @@ namespace StreamDeckCurrentChar
 
         private void HandleUiaSnapshot(UiaSnapshot snapshot)
         {
-            bool? liveMode = KeyboardHookFallback.QueryForegroundHangulMode();
+            bool? liveMode = (snapshot != null && snapshot.TaskbarHangulMode.HasValue)
+                ? snapshot.TaskbarHangulMode
+                : KeyboardHookFallback.QueryForegroundHangulMode();
+
             CharDisplayState next;
             lock (_lock)
             {
+                if (snapshot != null)
+                {
+                    _lastTaskbarHangulMode = snapshot.TaskbarHangulMode;
+                }
                 if (liveMode.HasValue)
                 {
                     _hangulModeHint = liveMode.Value;
@@ -96,18 +110,28 @@ namespace StreamDeckCurrentChar
                 _uiaMonitor.NotifyActivity();
             }
 
-            bool? liveMode = KeyboardHookFallback.QueryForegroundHangulMode();
+            bool? fallbackMode = KeyboardHookFallback.QueryForegroundHangulMode();
             CharDisplayState next;
             lock (_lock)
             {
                 if (ev.IsToggleHangul)
                 {
+                    bool? liveMode = fallbackMode.HasValue ? fallbackMode : _lastTaskbarHangulMode;
                     _hangulModeHint = liveMode.HasValue ? liveMode.Value : !_hangulModeHint;
+                    // Invalidate cached taskbar reading so the next UIA poll refreshes from source.
+                    _lastTaskbarHangulMode = null;
                     _composer.Reset();
                     next = BuildCurrentModeOnlyUpdate();
                 }
                 else
                 {
+                    // Any non-modifier typing key lifts initial-focus text suppression immediately.
+                    if (!ev.CtrlDown && !ev.AltDown && !ev.WinDown && !ev.IsNavigationReset)
+                    {
+                        _suppressInitialFocusText = false;
+                    }
+
+                    bool? liveMode = _lastTaskbarHangulMode.HasValue ? _lastTaskbarHangulMode : fallbackMode;
                     if (liveMode.HasValue)
                     {
                         _hangulModeHint = liveMode.Value;
@@ -131,6 +155,10 @@ namespace StreamDeckCurrentChar
             {
                 _lastFocusKey = focusKey;
                 _composer.Reset();
+                _uiaForcedFallbackForFocus = false;
+                _staleKeystrokeCount = 0;
+                _lastRawUiaText = snapshot.Text ?? string.Empty;
+                _uiaTextAtLastKey = _lastRawUiaText;
             }
 
             _uiaSupported = snapshot.Supported;
@@ -139,13 +167,53 @@ namespace StreamDeckCurrentChar
             if (snapshot.IsPassword)
             {
                 _composer.Reset();
+                _uiaForcedFallbackForFocus = false;
+                _staleKeystrokeCount = 0;
+                _suppressInitialFocusText = false;
+                _initialFocusText = string.Empty;
                 return CharDisplayState.Password(_hangulModeHint);
             }
 
             if (snapshot.Supported)
             {
+                string currentRaw = snapshot.Text ?? string.Empty;
+                bool uiaChanged = !string.Equals(currentRaw, _lastRawUiaText, StringComparison.Ordinal);
+                _lastRawUiaText = currentRaw;
+
+                if (uiaChanged)
+                {
+                    // UIA actually responded to typing; resume using UIA ground truth.
+                    _staleKeystrokeCount = 0;
+                    _uiaForcedFallbackForFocus = false;
+                    _uiaTextAtLastKey = currentRaw;
+                }
+
+                // If this focus already proved UIA is stale despite typing, keep driving via hook fallback.
+                if (_uiaForcedFallbackForFocus)
+                {
+                    return BuildHookStateWithCurrentMode();
+                }
+
                 // UIA owns the displayed character for this control.
                 _composer.Reset();
+
+                if (focusChanged)
+                {
+                    // Suppress existing trailing text when focus simply lands on a control
+                    // (e.g., clicking into an existing edit box or Explorer rename box).
+                    _suppressInitialFocusText = !string.IsNullOrEmpty(snapshot.Text);
+                    _initialFocusText = snapshot.Text ?? string.Empty;
+                    return CharDisplayState.Empty(_hangulModeHint, snapshot.Source);
+                }
+
+                if (_suppressInitialFocusText)
+                {
+                    if (string.Equals(snapshot.Text ?? string.Empty, _initialFocusText, StringComparison.Ordinal))
+                    {
+                        return CharDisplayState.Empty(_hangulModeHint, snapshot.Source);
+                    }
+                    _suppressInitialFocusText = false;
+                }
 
                 if (string.IsNullOrEmpty(snapshot.Text))
                 {
@@ -164,24 +232,16 @@ namespace StreamDeckCurrentChar
             }
 
             // UIA does not support this control; let hook fallback drive display.
+            _suppressInitialFocusText = false;
+            _initialFocusText = string.Empty;
+            _uiaForcedFallbackForFocus = false;
+            _staleKeystrokeCount = 0;
             if (focusChanged)
             {
                 return CharDisplayState.Empty(_hangulModeHint, CharSource.HookFallback);
             }
 
-            if (_lastEmitted != null && _lastEmitted.Source == CharSource.HookFallback)
-            {
-                return new CharDisplayState
-                {
-                    Text = _lastEmitted.Text,
-                    Kind = _lastEmitted.Kind,
-                    Source = CharSource.HookFallback,
-                    IsComposing = _lastEmitted.IsComposing,
-                    IsHangulMode = _hangulModeHint
-                };
-            }
-
-            return CharDisplayState.Empty(_hangulModeHint, CharSource.HookFallback);
+            return BuildHookStateWithCurrentMode();
         }
 
         private CharDisplayState ApplyKeyEvent(RawKeyEvent ev)
@@ -205,11 +265,32 @@ namespace StreamDeckCurrentChar
                 return _uiaSupported ? _lastEmitted : null;
             }
 
-            // While UIA actively supports this control, UIA provides ground truth.
-            if (_uiaSupported)
+            // While UIA actively supports this control, UIA provides ground truth — unless
+            // consecutive typing keys fail to change UIA output (e.g., editors exposing stale UIA).
+            if (_uiaSupported && !_uiaForcedFallbackForFocus)
             {
-                _composer.Reset();
-                return _lastEmitted;
+                if (!ev.IsNavigationReset && !KeyboardHookFallback.IsBackspace(ev.VirtualKey))
+                {
+                    if (string.Equals(_lastRawUiaText, _uiaTextAtLastKey, StringComparison.Ordinal))
+                    {
+                        _staleKeystrokeCount++;
+                        if (_staleKeystrokeCount >= 2)
+                        {
+                            _uiaForcedFallbackForFocus = true;
+                        }
+                    }
+                    else
+                    {
+                        _staleKeystrokeCount = 0;
+                        _uiaTextAtLastKey = _lastRawUiaText;
+                    }
+                }
+
+                if (!_uiaForcedFallbackForFocus)
+                {
+                    _composer.Reset();
+                    return _lastEmitted;
+                }
             }
 
             if (ev.IsNavigationReset)
@@ -306,6 +387,22 @@ namespace StreamDeckCurrentChar
             }
 
             return _lastEmitted;
+        }
+
+        private CharDisplayState BuildHookStateWithCurrentMode()
+        {
+            if (_lastEmitted != null && _lastEmitted.Source == CharSource.HookFallback)
+            {
+                return new CharDisplayState
+                {
+                    Text = _lastEmitted.Text,
+                    Kind = _lastEmitted.Kind,
+                    Source = CharSource.HookFallback,
+                    IsComposing = _lastEmitted.IsComposing,
+                    IsHangulMode = _hangulModeHint
+                };
+            }
+            return CharDisplayState.Empty(_hangulModeHint, CharSource.HookFallback);
         }
 
         private CharDisplayState BuildCurrentModeOnlyUpdate()

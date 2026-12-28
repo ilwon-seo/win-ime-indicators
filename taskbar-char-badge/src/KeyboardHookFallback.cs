@@ -55,6 +55,7 @@ namespace StreamDeckCurrentChar
 
         private const uint WM_IME_CONTROL = 0x0283;
         private static readonly IntPtr IMC_GETCONVERSIONMODE = new IntPtr(0x0001);
+        private static readonly IntPtr IMC_GETOPENSTATUS = new IntPtr(0x0005);
         private const int IME_CMODE_NATIVE = 0x0001;
         private const uint SMTO_ABORTIFHUNG = 0x0002;
 
@@ -112,8 +113,9 @@ namespace StreamDeckCurrentChar
         }
 
         /// <summary>
-        /// Queries the active foreground window's IME conversion mode safely using SendMessageTimeout.
-        /// Returns null if the mode cannot be queried.
+        /// Queries the actually focused child window's IME mode via GetGUIThreadInfo -> hwndFocus
+        /// (falling back to GetForegroundWindow) using SendMessageTimeout.
+        /// Works much better than top-level-only queries in multi-child apps such as Eclipse (SWT).
         /// </summary>
         public static bool? QueryForegroundHangulMode()
         {
@@ -122,30 +124,88 @@ namespace StreamDeckCurrentChar
                 IntPtr fgWnd = GetForegroundWindow();
                 if (fgWnd == IntPtr.Zero) return null;
 
-                IntPtr imeWnd = ImmGetDefaultIMEWnd(fgWnd);
-                if (imeWnd == IntPtr.Zero) return null;
-
-                IntPtr result;
-                IntPtr ok = SendMessageTimeout(
-                    imeWnd,
-                    WM_IME_CONTROL,
-                    IMC_GETCONVERSIONMODE,
-                    IntPtr.Zero,
-                    SMTO_ABORTIFHUNG,
-                    25,
-                    out result);
-
-                if (ok == IntPtr.Zero)
+                IntPtr targetWnd = GetFocusedChildWindow(fgWnd);
+                if (targetWnd == IntPtr.Zero)
                 {
-                    return null;
+                    targetWnd = fgWnd;
                 }
 
-                return (result.ToInt32() & IME_CMODE_NATIVE) != 0;
+                bool? mode = QueryHangulModeForHwnd(targetWnd);
+                if (mode.HasValue || targetWnd == fgWnd)
+                {
+                    return mode;
+                }
+
+                return QueryHangulModeForHwnd(fgWnd);
             }
             catch
             {
                 return null;
             }
+        }
+
+        private static IntPtr GetFocusedChildWindow(IntPtr fgWnd)
+        {
+            try
+            {
+                uint pid;
+                uint threadId = GetWindowThreadProcessId(fgWnd, out pid);
+                if (threadId == 0) return IntPtr.Zero;
+
+                var info = new GUITHREADINFO();
+                info.cbSize = Marshal.SizeOf(typeof(GUITHREADINFO));
+                if (!GetGUIThreadInfo(threadId, ref info))
+                {
+                    return IntPtr.Zero;
+                }
+
+                if (info.hwndFocus != IntPtr.Zero) return info.hwndFocus;
+                if (info.hwndActive != IntPtr.Zero) return info.hwndActive;
+                return IntPtr.Zero;
+            }
+            catch
+            {
+                return IntPtr.Zero;
+            }
+        }
+
+        private static bool? QueryHangulModeForHwnd(IntPtr hwnd)
+        {
+            IntPtr imeWnd = ImmGetDefaultIMEWnd(hwnd);
+            if (imeWnd == IntPtr.Zero) return null;
+
+            // Check open status first (explicitly 0 means alphanumeric/English mode).
+            IntPtr openResult;
+            IntPtr openOk = SendMessageTimeout(
+                imeWnd,
+                WM_IME_CONTROL,
+                IMC_GETOPENSTATUS,
+                IntPtr.Zero,
+                SMTO_ABORTIFHUNG,
+                25,
+                out openResult);
+
+            if (openOk != IntPtr.Zero && openResult == IntPtr.Zero)
+            {
+                return false;
+            }
+
+            IntPtr result;
+            IntPtr ok = SendMessageTimeout(
+                imeWnd,
+                WM_IME_CONTROL,
+                IMC_GETCONVERSIONMODE,
+                IntPtr.Zero,
+                SMTO_ABORTIFHUNG,
+                25,
+                out result);
+
+            if (ok == IntPtr.Zero)
+            {
+                return null;
+            }
+
+            return (result.ToInt32() & IME_CMODE_NATIVE) != 0;
         }
 
         /// <summary>
@@ -363,8 +423,38 @@ namespace StreamDeckCurrentChar
         [DllImport("kernel32.dll")]
         private static extern uint GetCurrentThreadId();
 
+        [StructLayout(LayoutKind.Sequential)]
+        private struct RECT
+        {
+            public int Left;
+            public int Top;
+            public int Right;
+            public int Bottom;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct GUITHREADINFO
+        {
+            public int cbSize;
+            public int flags;
+            public IntPtr hwndActive;
+            public IntPtr hwndFocus;
+            public IntPtr hwndCapture;
+            public IntPtr hwndMenuOwner;
+            public IntPtr hwndMoveSize;
+            public IntPtr hwndCaret;
+            public RECT rcCaret;
+        }
+
         [DllImport("user32.dll")]
         private static extern IntPtr GetForegroundWindow();
+
+        [DllImport("user32.dll")]
+        private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool GetGUIThreadInfo(uint idThread, ref GUITHREADINFO lpgui);
 
         [DllImport("imm32.dll")]
         private static extern IntPtr ImmGetDefaultIMEWnd(IntPtr hWnd);

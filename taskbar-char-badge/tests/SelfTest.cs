@@ -1,5 +1,6 @@
 using System;
 using System.Text;
+using System.Windows.Automation;
 using System.Xml;
 using StreamDeckCurrentChar;
 
@@ -21,6 +22,9 @@ internal static class SelfTest
         TestGraphemeAndWideDetection();
         TestSvgRenderingAndEscaping();
         TestHybridTrackerTransitions();
+        TestImeIndicatorParsing();
+        TestValuePatternControlTypeFilter();
+        TestEclipseHookFallbackAndStaleUia();
 
         Console.WriteLine();
         Console.WriteLine("Result: " + _passed + " passed, " + _failed + " failed.");
@@ -208,8 +212,8 @@ internal static class SelfTest
         CharDisplayState pwdKey = tracker.ProcessKeyEventForTest(MakeKey('A', false), true);
         AssertEq(CharKind.Password, pwdKey.Kind, "Keys ignored/masked in password field");
 
-        // 3. Focus switches back to UIA TextPattern app -> UIA takes ownership
-        CharDisplayState uia = tracker.ProcessUiaSnapshotForTest(new UiaSnapshot
+        // 3. Focus switches back to UIA TextPattern app -> initial trailing char is suppressed until text changes
+        CharDisplayState uiaInitial = tracker.ProcessUiaSnapshotForTest(new UiaSnapshot
         {
             Supported = true,
             Text = "Z",
@@ -217,13 +221,114 @@ internal static class SelfTest
             FocusProcessId = 300,
             FocusRuntimeId = "editor"
         }, false);
-        AssertEq("Z", uia.Text, "UIA owns display");
-        AssertEq(CharSource.UiaTextPattern, uia.Source, "Source is UiaTextPattern");
+        AssertEq(CharKind.Empty, uiaInitial.Kind, "Initial focus text suppressed on focus change");
+
+        CharDisplayState uiaUnchanged = tracker.ProcessUiaSnapshotForTest(new UiaSnapshot
+        {
+            Supported = true,
+            Text = "Z",
+            Source = CharSource.UiaTextPattern,
+            FocusProcessId = 300,
+            FocusRuntimeId = "editor"
+        }, false);
+        AssertEq(CharKind.Empty, uiaUnchanged.Kind, "Unchanged initial focus text remains suppressed");
+
+        CharDisplayState uiaTyped = tracker.ProcessUiaSnapshotForTest(new UiaSnapshot
+        {
+            Supported = true,
+            Text = "W",
+            Source = CharSource.UiaTextPattern,
+            FocusProcessId = 300,
+            FocusRuntimeId = "editor"
+        }, false);
+        AssertEq("W", uiaTyped.Text, "UIA owns display after text changes");
+        AssertEq(CharSource.UiaTextPattern, uiaTyped.Source, "Source is UiaTextPattern");
 
         // 4. Switch to unsupported app again -> composer was reset (starts fresh)
         tracker.ProcessUiaSnapshotForTest(UiaSnapshot.Unsupported(400, "cmd"), true);
         CharDisplayState fresh = tracker.ProcessKeyEventForTest(MakeKey('S', false), true);
         AssertEq("ㄴ", fresh.Text, "Fresh composer after focus change");
+    }
+
+    private static void TestImeIndicatorParsing()
+    {
+        AssertEq((bool?)true, UiaCharMonitor.TryParseImeIndicatorText("가", null), "IME '가' -> Hangul");
+        AssertEq((bool?)true, UiaCharMonitor.TryParseImeIndicatorText("한", null), "IME '한' -> Hangul");
+        AssertEq((bool?)true, UiaCharMonitor.TryParseImeIndicatorText("한글", null), "IME '한글' -> Hangul");
+        AssertEq((bool?)true, UiaCharMonitor.TryParseImeIndicatorText("한국어(대한민국) - Microsoft 입력기 - 한글", null), "IME full Korean Hangul -> true");
+        AssertEq((bool?)true, UiaCharMonitor.TryParseImeIndicatorText("트레이 입력 표시기 - 가", null), "IME tray indicator 가 -> true");
+        AssertEq((bool?)false, UiaCharMonitor.TryParseImeIndicatorText("A", null), "IME 'A' -> English");
+        AssertEq((bool?)false, UiaCharMonitor.TryParseImeIndicatorText("ENG", null), "IME 'ENG' -> English");
+        AssertEq((bool?)false, UiaCharMonitor.TryParseImeIndicatorText("영문", null), "IME '영문' -> English");
+        AssertEq((bool?)false, UiaCharMonitor.TryParseImeIndicatorText("한국어(대한민국) - Microsoft 입력기 - 영어", null), "IME Korean+English -> false");
+        AssertEq((bool?)false, UiaCharMonitor.TryParseImeIndicatorText("Korean - Microsoft IME - Alphanumeric", null), "IME Alphanumeric -> false");
+        AssertEq((bool?)null, UiaCharMonitor.TryParseImeIndicatorText("", null), "IME empty -> null");
+        AssertEq((bool?)null, UiaCharMonitor.TryParseImeIndicatorText("   ", null), "IME whitespace -> null");
+        AssertEq((bool?)null, UiaCharMonitor.TryParseImeIndicatorText("12:30 PM", null), "IME unrelated text -> null");
+        AssertEq((bool?)true, UiaCharMonitor.TryParseImeIndicatorText("Microsoft 입력기", "한글 입력 모드"), "IME HelpText fallback -> true");
+    }
+
+    private static void TestValuePatternControlTypeFilter()
+    {
+        AssertTrue(UiaCharMonitor.IsAllowedValuePatternControlType(ControlType.Edit), "Edit allowed for ValuePattern");
+        AssertTrue(UiaCharMonitor.IsAllowedValuePatternControlType(ControlType.Document), "Document allowed for ValuePattern");
+        AssertTrue(UiaCharMonitor.IsAllowedValuePatternControlType(ControlType.ComboBox), "ComboBox allowed for ValuePattern");
+        AssertTrue(!UiaCharMonitor.IsAllowedValuePatternControlType(ControlType.ListItem), "ListItem rejected (Explorer click)");
+        AssertTrue(!UiaCharMonitor.IsAllowedValuePatternControlType(ControlType.TreeItem), "TreeItem rejected");
+        AssertTrue(!UiaCharMonitor.IsAllowedValuePatternControlType(ControlType.DataItem), "DataItem rejected");
+        AssertTrue(!UiaCharMonitor.IsAllowedValuePatternControlType(ControlType.Button), "Button rejected");
+        AssertTrue(!UiaCharMonitor.IsAllowedValuePatternControlType(null), "Null ControlType rejected");
+    }
+
+    private static void TestEclipseHookFallbackAndStaleUia()
+    {
+        AssertTrue(UiaCharMonitor.IsHookPreferredProcess("eclipse"), "eclipse prefers hook fallback");
+        AssertTrue(UiaCharMonitor.IsHookPreferredProcess("Eclipse"), "Eclipse case-insensitive");
+        AssertTrue(UiaCharMonitor.IsHookPreferredProcess("springtoolsuite4"), "STS4 prefers hook fallback");
+        AssertTrue(!UiaCharMonitor.IsHookPreferredProcess("notepad"), "notepad uses UIA");
+        AssertTrue(!UiaCharMonitor.IsHookPreferredProcess("explorer"), "explorer uses UIA");
+
+        var newlineState = new CharDisplayState { Text = "\n", Kind = CharKind.Special, Source = CharSource.UiaValuePattern, IsHangulMode = true };
+        AssertTrue(newlineState.Describe().Contains("↵"), "Describe renders newline as ↵");
+
+        // Stale UIA (stuck on trailing newline while typing) automatically falls back to HookFallback.
+        var tracker = new HybridCharTracker(null);
+        tracker.ProcessUiaSnapshotForTest(new UiaSnapshot
+        {
+            Supported = true,
+            Text = "\n",
+            Source = CharSource.UiaValuePattern,
+            FocusProcessId = 500,
+            FocusRuntimeId = "stale-editor"
+        }, true);
+
+        tracker.ProcessKeyEventForTest(MakeKey('R', false), true); // 1st stale keystroke
+        CharDisplayState fallback = tracker.ProcessKeyEventForTest(MakeKey('K', false), true); // 2nd stale keystroke -> switches to HookFallback
+        AssertEq(CharSource.HookFallback, fallback.Source, "Stale UIA auto-switches to HookFallback");
+        AssertEq("ㅏ", fallback.Text, "2nd key renders in HookFallback after takeover");
+
+        // Subsequent stale UIA poll does not hijack HookFallback back.
+        CharDisplayState stillHook = tracker.ProcessUiaSnapshotForTest(new UiaSnapshot
+        {
+            Supported = true,
+            Text = "\n",
+            Source = CharSource.UiaValuePattern,
+            FocusProcessId = 500,
+            FocusRuntimeId = "stale-editor"
+        }, true);
+        AssertEq(CharSource.HookFallback, stillHook.Source, "Stale UIA stays on HookFallback while unchanged");
+
+        // Once UIA actually changes, UIA resumes ownership cleanly.
+        CharDisplayState uiaResumed = tracker.ProcessUiaSnapshotForTest(new UiaSnapshot
+        {
+            Supported = true,
+            Text = "X",
+            Source = CharSource.UiaTextPattern,
+            FocusProcessId = 500,
+            FocusRuntimeId = "stale-editor"
+        }, false);
+        AssertEq(CharSource.UiaTextPattern, uiaResumed.Source, "UIA resumes when it updates");
+        AssertEq("X", uiaResumed.Text, "UIA shows updated char");
     }
 
     private static RawKeyEvent MakeKey(char vkUpper, bool shift)

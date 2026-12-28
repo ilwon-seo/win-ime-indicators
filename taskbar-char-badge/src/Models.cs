@@ -77,7 +77,12 @@ namespace StreamDeckCurrentChar
             }
             string mode = IsHangulMode ? "한" : "EN";
             string comp = IsComposing ? " [조합중]" : string.Empty;
-            string disp = string.IsNullOrEmpty(Text) ? "(empty)" : Text;
+            string disp;
+            if (string.IsNullOrEmpty(Text)) disp = "(empty)";
+            else if (Text == " ") disp = "␣";
+            else if (Text == "\r" || Text == "\n") disp = "↵";
+            else if (Text == "\t") disp = "⇥";
+            else disp = Text;
             return "[" + src + " | " + mode + "] " + disp + comp;
         }
     }
